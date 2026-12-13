@@ -1,6 +1,5 @@
 addopts
 artistname
-cachix
 capsys
 devkit
 direnv
