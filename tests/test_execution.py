@@ -13,7 +13,7 @@ import pytest
 
 from lb_mapper.cli import execute, export_history, verify
 from lb_mapper.execution import apply_deletion, apply_mapping
-from lb_mapper.lb_client import Listen
+from lb_mapper.lb_client import Listen, ListenBrainzClient
 from lb_mapper.review import DeletionAction, MappingAction, validate_actions
 from tests.fixtures import MBID, MSID, OTHER_MBID, OTHER_MSID, TIMESTAMP, occurrence
 
@@ -133,7 +133,49 @@ def test_deletion_rechecks_current_link_and_reports_scheduling() -> None:
     lb.delete_listen.assert_not_called()
 
 
-def test_batch_failure_returns_nonzero_and_keeps_result_record() -> None:
+def test_review_conflicts_skip_only_the_affected_actions() -> None:
+    lb = Mock()
+    lb.get_manual_mapping.side_effect = [OTHER_MBID, MBID, None]
+    lb.get_listen.side_effect = [
+        Listen(TIMESTAMP, OTHER_MSID, 'A', 'B', '', None),
+        Listen(TIMESTAMP - 1, OTHER_MSID, 'A', 'B', '', None),
+    ]
+    plan = validate_actions(
+        {
+            'user': 'user',
+            'mappings': [{'recording_msid': MSID, 'recording_mbid': MBID}],
+            'deletions': [
+                occurrence(msid=OTHER_MSID),
+                occurrence(TIMESTAMP - 1, OTHER_MSID),
+            ],
+        }
+    )
+    output = io.StringIO()
+
+    with pytest.raises(SystemExit) as exc:
+        execute._execute(lb, plan, output)
+
+    assert exc.value.code == 1
+    rows = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [row['status'] for row in rows] == ['error', 'error', 'scheduled']
+    lb.submit_mapping.assert_not_called()
+    lb.delete_listen.assert_called_once_with(TIMESTAMP - 1, OTHER_MSID)
+
+
+@pytest.mark.parametrize(
+    'reads, submitted',
+    (
+        ([httpx.ConnectError('offline')], False),
+        ([ValueError('malformed mapping')], False),
+        ([None, OTHER_MBID], True),
+    ),
+)
+def test_batch_stops_after_recording_an_uncertain_result(
+    reads: list[Exception | str | None], submitted: bool
+) -> None:
+    lb = MagicMock()
+    lb.__enter__.return_value = lb
+    lb.get_manual_mapping.side_effect = reads
     data = {
         'user': 'user',
         'mappings': [
@@ -146,12 +188,9 @@ def test_batch_failure_returns_nonzero_and_keeps_result_record() -> None:
     with (
         patch('sys.argv', ['execute', '--apply']),
         patch('sys.stdin', io.StringIO(json.dumps(data))),
+        patch.object(execute, 'load_dotenv'),
         patch.object(execute, 'require_env', side_effect=['user', 'offline']),
-        patch.object(execute, 'ListenBrainzClient'),
-        patch.object(
-            execute, 'apply_mapping', side_effect=httpx.ConnectError('offline')
-        ) as mapping,
-        patch.object(execute, 'apply_deletion') as deletion,
+        patch.object(execute, 'ListenBrainzClient', return_value=lb),
     ):
         output = io.StringIO()
         with redirect_stdout(output), pytest.raises(SystemExit) as exc:
@@ -164,8 +203,65 @@ def test_batch_failure_returns_nonzero_and_keeps_result_record() -> None:
     assert row['status'] == 'error'
     assert row['recording_msid'] == MSID
 
-    mapping.assert_called_once()
-    deletion.assert_not_called()
+    if submitted:
+        lb.submit_mapping.assert_called_once_with(MSID, MBID)
+    else:
+        lb.submit_mapping.assert_not_called()
+    lb.get_listen.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'method, status, cause',
+    (
+        ('GET', 200, 'JSONDecodeError'),
+        ('POST', 200, 'JSONDecodeError'),
+        ('POST', None, 'ReadTimeout'),
+        ('POST', 401, '401'),
+    ),
+)
+def test_deletion_error_identifies_an_unconfirmed_submission(
+    method: str, status: int | None, cause: str
+) -> None:
+    plan = validate_actions(
+        {'user': 'user', 'deletions': [occurrence(), occurrence(TIMESTAMP - 1)]}
+    )
+    listen = Listen(TIMESTAMP, MSID, 'A', 'B', '', None)
+    missing = httpx.Response(
+        404, json={'status': 'none'}, request=httpx.Request('GET', 'https://test')
+    )
+    failed_request = httpx.Request(
+        method,
+        'https://test/?key=private-query',
+        headers={'Authorization': 'Token private-header'},
+    )
+    invalid = (
+        httpx.ReadTimeout('private detail', request=failed_request)
+        if status is None
+        else httpx.Response(
+            status, text='<html>private body</html>', request=failed_request
+        )
+    )
+    submitted = method == 'POST'
+    responses = [missing, invalid] if submitted else [invalid]
+    output = io.StringIO()
+
+    with (
+        ListenBrainzClient('offline') as lb,
+        patch.object(lb, 'get_listen', return_value=listen) as lookup,
+        patch('lb_mapper.lb_client.time.sleep'),
+        patch.object(lb._client, 'request', side_effect=responses) as request,
+        pytest.raises(SystemExit) as exc,
+    ):
+        execute._execute(lb, plan, output)
+
+    assert exc.value.code == 1
+    row = json.loads(output.getvalue())
+    assert row['status'] == 'error'
+    assert ('Deletion submission unconfirmed' in row['error']) is submitted
+    assert cause in row['error']
+    assert 'private' not in output.getvalue()
+    lookup.assert_called_once_with('user', TIMESTAMP, MSID)
+    assert request.call_args.args[0] == method
 
 
 def test_hardlinked_output_is_rejected_before_account_requests(tmp_path: Path) -> None:

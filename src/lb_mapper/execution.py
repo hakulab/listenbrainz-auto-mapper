@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import httpx
+
 from lb_mapper.lb_client import ListenBrainzClient
 from lb_mapper.review import DeletionAction, MappingAction
+
+
+class ReviewConflict(ValueError):
+    """The current account state invalidates only this reviewed action."""
 
 
 def apply_mapping(lb: ListenBrainzClient, item: MappingAction) -> str:
@@ -11,7 +17,7 @@ def apply_mapping(lb: ListenBrainzClient, item: MappingAction) -> str:
     if current == item['recording_mbid']:
         return 'unchanged'
     if current is not None and current != item.get('previous_recording_mbid'):
-        raise ValueError('A different manual mapping exists. Re-review this MSID')
+        raise ReviewConflict('A different manual mapping exists. Re-review this MSID')
 
     lb.submit_mapping(item['recording_msid'], item['recording_mbid'])
     if lb.get_manual_mapping(item['recording_msid']) != item['recording_mbid']:
@@ -25,9 +31,19 @@ def apply_deletion(lb: ListenBrainzClient, user: str, item: DeletionAction) -> s
     if listen is None:
         return 'absent'
     if listen.is_linked or lb.get_manual_mapping(item['recording_msid']) is not None:
-        raise ValueError('Listen is now linked. Re-review before deleting it')
+        raise ReviewConflict('Listen is now linked. Re-review before deleting it')
 
-    lb.delete_listen(item['listened_at'], item['recording_msid'])
+    try:
+        lb.delete_listen(item['listened_at'], item['recording_msid'])
+    except (httpx.HTTPError, ValueError) as exc:
+        cause = type(exc).__name__
+        if isinstance(exc, httpx.HTTPStatusError):
+            cause += f' HTTP {exc.response.status_code}'
+
+        raise RuntimeError(
+            f'Deletion submission unconfirmed ({cause}). Reconcile before retrying.'
+        ) from exc
+
     return 'scheduled'
 
 
