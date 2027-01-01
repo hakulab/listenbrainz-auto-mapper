@@ -60,7 +60,7 @@ If the user wants new listens included during a long run, keep the original snap
 
 ## Find candidates
 
-Start with the submitted metadata. Both search helpers group snapshot rows by MSID and retain every occurrence under `listens`. Join records by `recording_msid` from the snapshot throughout the run, since array positions can differ. Resolve conflicting metadata within a group before choosing a mapping.
+Start with the submitted metadata. `lookup_batch` and `search_batch` group snapshot rows by MSID and retain every occurrence under `listens`. Join records by `recording_msid` from the snapshot throughout the run, since array positions can differ. Resolve conflicting metadata within a group before choosing a mapping.
 
 ```bash
 uv run \
@@ -82,7 +82,7 @@ uv run \
     --output "$run/labs.jsonl"
 ```
 
-Reuse each [search journal](../../../src/lb_mapper/cli/search_journal.py) to skip successful queries and retry failures. A success supersedes an earlier error only when `recording_msid`, source, operation, query, and offset all match. If only the MSID differs, rerun the failed entry against the same journal to record the cached result without another request. Never count `status: error` as a miss. Labs can also return an empty result during a backend failure, so a Labs miss alone never establishes absence.
+Reuse each [search journal](../../../src/lb_mapper/cli/search_journal.py) to skip successful queries and retry failures. A successful result supersedes an error only for the same MSID, source, operation, query, and page offset. If only the MSID differs, rerun the failed entry against the same journal to record the cached result without another request. Never count `status: error` as a miss. Labs can also return an empty result during a backend failure, so a Labs miss alone never establishes absence.
 
 ## Check recording identity
 
