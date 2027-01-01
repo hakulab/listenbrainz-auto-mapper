@@ -198,18 +198,33 @@ class ListenBrainzClient:
                 params={'recording_msid': recording_msid},
             )
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 404:
-                return None
-            raise
+            if exc.response.status_code != 404:
+                raise
+            data = exc.response.json()
+            if (
+                not isinstance(data, dict)
+                or data.get('status') != 'none'
+                or 'mapping' in data
+            ):
+                raise ValueError('Unexpected ListenBrainz 404 response') from exc
+            return None
 
-        data = resp.json()
-        if not isinstance(data, dict) or not isinstance(data.get('mapping'), dict):
+        mapping = _require_ok(resp).get('mapping')
+        if not isinstance(mapping, dict):
             raise ValueError('ListenBrainz returned malformed manual mapping')
 
-        return uuid_string(data['mapping'].get('recording_mbid'))
+        try:
+            msid = uuid_string(mapping.get('recording_msid'))
+            mbid = uuid_string(mapping.get('recording_mbid'))
+        except ValueError:
+            raise ValueError('ListenBrainz returned invalid mapping IDs') from None
+
+        if msid != recording_msid:
+            raise ValueError('ListenBrainz returned a mapping for a different MSID')
+        return mbid
 
     def submit_mapping(self, recording_msid: str, recording_mbid: str) -> None:
-        self._request(
+        resp = self._request(
             'POST',
             '/1/metadata/submit_manual_mapping/',
             json={
@@ -217,9 +232,10 @@ class ListenBrainzClient:
                 'recording_mbid': recording_mbid,
             },
         )
+        _require_ok(resp)
 
     def delete_listen(self, listened_at: int, recording_msid: str) -> None:
-        self._request(
+        resp = self._request(
             'POST',
             '/1/delete-listen',
             json={
@@ -227,6 +243,7 @@ class ListenBrainzClient:
                 'recording_msid': recording_msid,
             },
         )
+        _require_ok(resp)
 
     def list_exports(self) -> list[dict[str, Any]]:
         data: list[dict[str, Any]] = self._request('GET', '/1/export/list').json()
@@ -330,3 +347,14 @@ class ListenBrainzClient:
             return
 
         self._sleep_for_reset(resp)
+
+
+def _require_ok(resp: httpx.Response) -> dict[str, Any]:
+    data = resp.json()
+    if (
+        resp.status_code != 200
+        or not isinstance(data, dict)
+        or data.get('status') != 'ok'
+    ):
+        raise ValueError('ListenBrainz did not confirm the account request')
+    return data

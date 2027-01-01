@@ -133,7 +133,44 @@ def test_deletion_rechecks_current_link_and_reports_scheduling() -> None:
     lb.delete_listen.assert_not_called()
 
 
-def test_batch_failure_returns_nonzero_and_keeps_result_record() -> None:
+def test_review_conflicts_skip_only_the_affected_actions() -> None:
+    lb = Mock()
+    lb.get_manual_mapping.side_effect = [OTHER_MBID, None]
+    lb.get_listen.side_effect = [
+        Listen(TIMESTAMP, OTHER_MSID, 'A', 'B', '', {'recording_mbid': MBID}),
+        Listen(TIMESTAMP - 1, OTHER_MSID, 'A', 'B', '', None),
+    ]
+    plan = validate_actions(
+        {
+            'user': 'user',
+            'mappings': [{'recording_msid': MSID, 'recording_mbid': MBID}],
+            'deletions': [
+                occurrence(msid=OTHER_MSID),
+                occurrence(TIMESTAMP - 1, OTHER_MSID),
+            ],
+        }
+    )
+    output = io.StringIO()
+
+    with pytest.raises(SystemExit) as exc:
+        execute._execute(lb, 'user', plan, output)
+
+    assert exc.value.code == 1
+    rows = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [row['status'] for row in rows] == ['error', 'error', 'scheduled']
+    lb.submit_mapping.assert_not_called()
+    lb.delete_listen.assert_called_once_with(TIMESTAMP - 1, OTHER_MSID)
+
+
+@pytest.mark.parametrize(
+    'error',
+    (
+        httpx.ConnectError('offline'),
+        ValueError('malformed mapping'),
+        RuntimeError('unconfirmed readback'),
+    ),
+)
+def test_batch_stops_after_recording_an_uncertain_result(error: Exception) -> None:
     data = {
         'user': 'user',
         'mappings': [
@@ -146,12 +183,11 @@ def test_batch_failure_returns_nonzero_and_keeps_result_record() -> None:
     with (
         patch('sys.argv', ['execute', '--apply']),
         patch('sys.stdin', io.StringIO(json.dumps(data))),
+        patch.object(execute, 'load_dotenv'),
         patch.object(execute, 'require_env', side_effect=['user', 'offline']),
         patch.object(execute, 'ListenBrainzClient'),
-        patch.object(
-            execute, 'apply_mapping', side_effect=httpx.ConnectError('offline')
-        ) as mapping,
-        patch.object(execute, 'apply_deletion') as deletion,
+        patch.object(execute, 'apply_mapping', side_effect=error) as mapping,
+        patch.object(execute, 'apply_deletion', return_value='absent') as deletion,
     ):
         output = io.StringIO()
         with redirect_stdout(output), pytest.raises(SystemExit) as exc:

@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 
 from lb_mapper.artifacts import read_json, repair_jsonl, write_json, write_record
 from lb_mapper.cli import require_env, validate_paths
-from lb_mapper.execution import apply_deletion, apply_mapping
+from lb_mapper.execution import ReviewConflict, apply_deletion, apply_mapping
 from lb_mapper.lb_client import ListenBrainzClient
 from lb_mapper.review import ActionPlan, DeletionAction, MappingAction, validate_actions
 
@@ -29,7 +29,7 @@ def _execute(
     ):
         for i, item in enumerate(items, 1):
             record: dict[str, Any] = {'action': action, **item}
-            request_failed = False
+            stop_batch = False
 
             try:
                 record['status'] = (
@@ -39,7 +39,7 @@ def _execute(
                 )
             except (httpx.HTTPError, ValueError, RuntimeError) as exc:
                 failed = True
-                request_failed = isinstance(exc, httpx.HTTPError)
+                stop_batch = not isinstance(exc, ReviewConflict)
                 record.update(status='error', error=f'{type(exc).__name__}: {exc}')
 
             write_record(record, stream)
@@ -49,7 +49,7 @@ def _execute(
                 flush=True,
             )
 
-            if request_failed:
+            if stop_batch:
                 raise SystemExit(1)
 
     if failed:
