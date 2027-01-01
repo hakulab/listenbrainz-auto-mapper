@@ -5,26 +5,64 @@ description: Research, link, and clean up unlinked ListenBrainz listens using re
 
 # Map Listens
 
-Collect and process recent unlinked listen occurrences for `LB_USER`, using `LB_TOKEN` from `.env`. Count defaults to 100.
+Find the recording behind each unlinked listen. A mapping applies to every occurrence of a recording MSID and preserves the submitted title and metadata. A deletion targets one `(listened_at, recording_msid)` occurrence.
 
 ## Authorization and review
 
-The coordinating agent owns final review and decisions, examining the actual candidates and sources for every proposed link, deletion, and classical substitution. Honor authorization already given for mappings, deletions, and classical substitutions. If the user asks the agent to review and execute, perform that review and execute within that scope. Obtain any missing mutation authorization before applying actions.
+- The coordinating agent makes the final decision on every link, classical substitution, and deletion. Examine the actual candidates and sources, and check each agent's proposal against the latest journals for that MSID.
+- Honor authorization already granted for each action. When asked to review and execute, do both within scope. Obtain any missing authorization before applying actions.
+- On large runs, mapping-check agents can research disjoint MSID groups from saved artifacts. The coordinator queues and paces API requests. Keep agents read-only against ListenBrainz. Use GPT-6 Luna (`gpt-6-luna`) for these agents. If unavailable, report the limitation before choosing another model.
+- Make a best effort to find a match before considering deletion. Keep failed searches and unfinished research pending. Neither service outages nor a listen's language or script justify deletion.
 
-The cleanup goal is best-effort matching followed by deletion of genuinely unresolved listens. Search errors and unfinished research remain pending. A successful search with no acceptable candidate can support deletion after independent MusicBrainz recovery and final review. Labs can return an empty result when its search backend fails, so a Labs miss alone never establishes absence. Script or language alone does not establish that a listen is unmatchable.
+## Collect a snapshot
 
-For classical music, another performer's recording is acceptable when it represents the same work, catalog number, key, movement, and arrangement. Preserve instrumentation and named arrangements when substituting performers. Label it `substitute` so the changed performer is visible in the review record. Linking changes the MSID mapping and preserves the submitted title and metadata.
+From the repository root, enter `nix develop` for the pinned Python and uv. Use `LB_USER` and `LB_TOKEN` from `.env`. Workers share the checkout's `.venv`. Initialize it once with `uv sync --locked` if needed. Never sync or change dependencies while an account job may be running.
 
-## Run artifacts and commands
-
-Enter the repository's Nix development shell with `nix develop` to provide the pinned Python and uv, then initialize the locked environment once with `uv sync --locked`. Run Python with `uv run --no-sync` from the repo root in that shell. Parallel workers must share that initialized environment without syncing dependencies during active jobs. Create an ignored `runs/<run-name>/` directory. Keep the snapshot, query results, evidence, decisions, action plan, and execution / verification records there.
+Keep snapshots, queries, evidence, decisions, plans, and execution and verification records under the ignored `runs/` directory. Never save tokens there. Replace the example count with the requested number of unlinked occurrences, or omit `"$count"` to use the [CLI default](../../../src/lb_mapper/cli/fetch_listens.py).
 
 ```bash
-run=runs/<run-name>
+run="runs/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$run"
+count=100
+```
+
+Serialize ListenBrainz API and Labs requests in one process at a time per run, including health checks and verification. Both clients impose a fixed delay of [`LB_REQUEST_INTERVAL`](../../../src/lb_mapper/__init__.py) seconds before each request. During instability, add bounded backoff between commands or direct requests and avoid concurrent retry loops. Use one process for all MusicBrainz requests, including direct API research.
+
+For recent listens, `fetch_listens` walks the history newest first until it finds enough unlinked occurrences or reaches the end.
+
+```bash
 uv run \
   --no-sync \
-  python -m lb_mapper.cli.fetch_listens COUNT --output "$run/listens.json"
+  python -m lb_mapper.cli.fetch_listens "$count" --output "$run/listens.json"
+```
+
+For large or sparse histories, fetch the enriched export recommended for [complete history](https://listenbrainz.readthedocs.io/en/latest/users/api/core.html). Reuse the archive path and saved state file to resume. The export reader processes months newest first.
+
+```bash
+uv run \
+  --no-sync \
+  python -m lb_mapper.cli.export_history --output "$run/history.zip"
+
+uv run \
+  --no-sync \
+  python -m lb_mapper.cli.fetch_listens "$count" \
+    --output "$run/listens.json" \
+    --export "$run/history.zip"
+```
+
+For a bounded time window, call [`ListenBrainzClient.iter_listens`](../../../src/lb_mapper/lb_client.py) in Python with the exclusive upper timestamp as `max_ts` and stop when listens fall below the lower bound. Follow [`cli/fetch_listens.py`](../../../src/lb_mapper/cli/fetch_listens.py) to save a snapshot with `user` and an `unlinked` array. For each unlinked listen, map `artist_name`, `track_name`, and `release_name` to `artist`, `track`, and `release` and preserve the other snapshot fields.
+
+If the user wants new listens included during a long run, keep the original snapshot unchanged.
+
+1. Scan the requested window periodically and once more before finishing. Overlap successive scans to catch late arrivals.
+2. Compare each `(listened_at, recording_msid)` pair against all previous snapshots. Save only new unlinked occurrences in a separate snapshot per scan.
+3. If an MSID recurs, confirm that the new listen identifies the same recording before reusing its mapping. Never carry a scheduled deletion over to another occurrence.
+
+## Find candidates
+
+Start with the submitted metadata. `lookup_batch` and `search_batch` group snapshot rows by MSID and retain every occurrence under `listens`. Join records by `recording_msid` from the snapshot throughout the run, since array positions can differ. Resolve conflicting metadata within a group before choosing a mapping.
+
+```bash
 uv run \
   --no-sync \
   python -m lb_mapper.cli.lookup_batch \
@@ -32,26 +70,9 @@ uv run \
     --output "$run/exact.jsonl"
 ```
 
-Keep ListenBrainz API and Labs requests in one process per run, including health probes and verification. The clients wait `LB_REQUEST_INTERVAL` seconds (`src/lb_mapper/__init__.py`) before each request. During service instability, raise it for the run and avoid concurrent retry loops. Research agents can work from saved artifacts while account operations remain serial.
+Labs normalizes pairs during bulk lookup. Request echoes and indices identify which input received a candidate. Different raw pairs can collide. Leave missing rows unresolved and never propagate hits between pairs based on normalization alone.
 
-For large or sparse histories, use an enriched history export. ListenBrainz recommends the export API for complete history and the listens endpoint for recent listens, bounded queries, and incremental updates. An export job can be resumed using its saved state, and exported months are processed newest first:
-
-```bash
-uv run \
-  --no-sync \
-  python -m lb_mapper.cli.export_history --output "$run/history.zip"
-uv run \
-  --no-sync \
-  python -m lb_mapper.cli.fetch_listens COUNT \
-    --export "$run/history.zip" \
-    --output "$run/listens.json"
-```
-
-The search helper groups occurrences by MSID, preserving all occurrences under `listens`. Review conflicting metadata within a group before selecting one mapping.
-
-The bulk lookup's canonical normalized candidate still needs identity review. Request echoes and indices establish input routing, while artist, title, version, and release fields establish musical identity. Different raw pairs can collide under server normalization, so a missing row remains unresolved. Do not propagate candidates across merely normalized pairs.
-
-Review lookup candidates, then write unresolved groups to `unresolved.json` and run fuzzy search. The input is an array of objects with `artist` and `track`, or a snapshot whose `unlinked` array keeps only the unresolved listens:
+Review exact candidates, then run fuzzy search on unresolved groups. Write `unresolved.json` as a snapshot filtered to those `unlinked` listens or an array of objects with `recording_msid`, `artist`, and `track`.
 
 ```bash
 uv run \
@@ -61,89 +82,180 @@ uv run \
     --output "$run/labs.jsonl"
 ```
 
-Reusing the search output file resumes successful queries and retries failed ones. Never interpret `status: error` as no match.
+Reuse each [search journal](../../../src/lb_mapper/cli/search_journal.py) to skip successful queries and retry failures. A successful result supersedes an error only for the same MSID, source, operation, query, and page offset. If only the MSID differs, rerun the failed entry against the same journal to record the cached result without another request. Never count `status: error` as a miss. Labs can also return an empty result during a backend failure, so a Labs miss alone never establishes absence.
 
-For recovery queries, write an array of objects to a JSON file. Each object identifies its `recording_msid` and either `artist` / `track` or an explicit MusicBrainz Lucene `query`:
+## Check recording identity
+
+Treat exact and fuzzy hits as candidates regardless of score. A saved first-party listing suffices when it contains the relevant edition details. A search URL alone provides no identity evidence.
+
+- **Track and release.** Follow the matching track on the source edition to its MusicBrainz recording. Multiple releases can share a recording even when bonus tracks shift its position.
+
+  - Compare the track's title, credits, release date, disc and track numbers, and duration when available. Album listings can include performers from other tracks and show total durations for grouped works.
+  - Check that the ISRC belongs to this track and not a neighboring one. A matching ISRC supports a link, but several recording entries can share it, including edits.
+  - For similar titles, credits, or durations, compare the actual performers, arrangement, guest credits, and language on the source and candidate releases. Use track positions and neighboring tracks to distinguish versions with the same title and performers.
+  - If the canonical title, credits, or duration differ, confirm the version independently with publisher track credits or a corroborated track ISRC. Leave unresolved conflicts pending.
+
+- **Names and titles.** Require corroborating evidence for generic titles, ambiguous romanizations, similar spellings, shared given names, and kanji homophones.
+
+- **Performance and version.** Check the singer or credited voice actor and the recording's `video` flag.
+
+  - Rule out videos for audio listens. If the medium suggests video, check the publisher's track listing even when `video` is false.
+  - For vocal tracks, rule out instrumentals and other singers. A vocal and its instrumental can have identical durations.
+  - Distinguish studio and live versions, alternate takes, remixes, arrangements, TV edits, excerpts, and extended versions. Remastering alone usually preserves recording identity.
+
+- **Classical substitutions.** Another performer is acceptable only for the same work, catalog number, key, movement, instrumentation, and arrangement. Preserve named arrangements.
+
+  - Match the exact excerpt, complete movement, or group of movements on the source track. Compare track boundaries with the score before treating an abbreviated title as evidence of omitted music.
+  - Use `link` when only the original recording's display credit differs. Identify any substituted performance explicitly in the decision.
+
+## Recover missed matches
+
+Choose recovery methods based on the evidence missing for each unresolved MSID.
+
+### Check names and localized titles
+
+Record verified aliases with their source and context. A flat bidirectional cache cannot establish one-to-one translations. Retry `lookup_batch` with an array of objects containing `recording_msid`, `artist`, and `track` and save the results in a separate journal such as `variants.jsonl`.
+
+- Check native-script names, canonical romanizations, and localized titles in both directions. Preserve catalog tokens and mixed-script segments.
+- Where supported, look up the same track ID across storefronts. Match by the returned ID, since result order can vary. Check differences in album or version.
+- Try the base title without storefront album, film, or featured-artist suffixes. Search the exact native title with a reduced artist credit and again with the full combination, including featured artists. Verify the full credit and version after retrieval.
+
+### Search MusicBrainz recordings
+
+Write `queries.json` as an array of objects with `recording_msid` and either an `artist` / `track` pair or a Lucene `query`.
 
 ```bash
 uv run \
   --no-sync \
   python -m lb_mapper.cli.search_batch \
-    --source musicbrainz \
     --input "$run/queries.json" \
-    --output "$run/musicbrainz.jsonl"
+    --output "$run/musicbrainz.jsonl" \
+    --source musicbrainz
 ```
 
-An object with `recording_mbid` performs a MusicBrainz lookup with artist credits, releases, ISRCs, and work relationships. A lookup of a merged recording returns its surviving ID, so copy target MBIDs from the returned records and confirm every selected target with a successful canonical recording lookup before preparing actions. Preparation checks the selected MSID / target pairs against this MusicBrainz JSONL journal. One process owns MusicBrainz requests during a run. Use supported recording-index fields such as `recording`, `artist`, `artistname`, `release`, `isrc`, and `comment`. The recording index has no `composer` or `work` field. Search catalog and movement tokens in `recording`, then inspect work relationships to establish composer identity. An unsupported field returning zero results does not support deletion. See [MusicBrainz search fields](https://musicbrainz.org/doc/MusicBrainz_API/Search).
+- Use [recording search fields](https://musicbrainz.org/doc/MusicBrainz_API/Search) such as `recording`, `artist`, `artistname`, `release`, `isrc`, and `comment`. The recording index lacks `composer` and `work`. Search catalog and movement tokens in `recording`, then inspect work relationships to establish the composer. Zero results from an unsupported field give no evidence of absence.
+- When an `OR` query combines listens, keep each clause tied to its MSID and verify hits against each listen separately. Even a complete result set can contain hits for only one clause.
+- Check `result_count` and `result_offset` for the whole query. Before counting a miss on partial results, complete a narrower search for each unresolved listen or fetch the remaining pages using `next_offset` as the next query's `offset`.
 
-Search records retain `result_count`, `result_offset`, and `next_offset` when further results exist. Narrow a broad query or request another page using its `offset` before concluding that no acceptable candidate exists.
+### Find releases and works
 
-## Finding an acceptable match
+Use first-party track metadata, artist discographies, or publisher catalogs to identify the source edition. For endpoints outside `search_batch`, call [`mb_search._request`](../../../src/lb_mapper/mb_search.py) in Python to preserve request pacing.
 
-Search original metadata first. Treat fuzzy hits as candidates whose identity still needs checking. Search results and index scores do not establish a match.
+- **Album URLs.** If a source provides a digital album URL or an ID that resolves to one, pass one URL as `resource` per `/url` lookup with `inc=release-rels`. When reviewing batch results from repeated `resource` parameters, match each echoed `resource` to the exact requested URL because the response can omit entries.
 
-- Check titles, artist identity, release context, duration, ISRC, and source URLs when available. Use per-track durations, since album pages can show totals for grouped works. Multiple releases can share one recording. A recording may credit the composer while its release credits the performers, so inspect both before excluding it.
-- Preserve version distinctions: live, studio, instrumental, remix, arrangement, TV edit, and extended versions can be different recordings. Remastering alone usually retains the recording identity.
-- Classical catalog tags, work numbers, keys, and movements must agree. Movement titles can abbreviate internal tempo changes. Compare source track segmentation and score structure before treating omitted title words as omitted music. A composition match permits performer substitution under this project's policy. Identify the substituted performance explicitly.
-- Generic titles and ambiguous romanizations need corroboration. Given names, similar spellings, and kanji homophones do not independently establish artist or title identity.
+- **Releases.** Search the [release index](https://musicbrainz.org/doc/MusicBrainz_API/Search/ReleaseSearch) for the verified album and artist aliases. If a title or URL lookup misses, try the label catalog number (`catno`) or `barcode`.
 
-For unresolved items, use the recovery angles justified by their metadata:
+  - Recheck the title, credits, and track position. Labels can reuse catalog numbers.
+  - Inspect each relevant release's media and tracks with `inc=recordings+artist-credits`. Track and recording titles can differ, and a recording can credit the composer while the release credits performers.
 
-- Verified native-script names, canonical romanizations, and localized titles in both directions. Preserve catalog information and mixed-script title segments.
-- Base titles without storefront album, film, or feature-credit suffixes. Keep version distinctions in the identity review even when simplifying the search query.
-- Simplified multi-artist credits and featured-artist variants. Verify the full credit after retrieval.
-- Direct MusicBrainz queries with distinctive title tokens, release context, ISRC, or classical catalog / movement identifiers. Broaden classical searches to other performers before declaring failure.
-- Search a verified source album with its artist aliases and inspect the returned release track titles and associated recordings. A release track can have a different title from its recording, so a recording-title miss can still have an exact album-track match.
-- Web research on MusicBrainz, the source album page, artist discography, or publisher catalog to resolve naming and work identity.
+- **Works.** Search the [work index](https://musicbrainz.org/doc/MusicBrainz_API/Search#Work) by title or alias with the composer's name in `artist`.
 
-Before proposing deletion, check a distinctive title without the original artist restriction, or use a verified alternate credit with release / catalog context when the title is generic. For romanized or translated source metadata, inspect the native source track listing and search its exact native title before concluding absence. Broaden localized-release searches to verified romanized titles, credited composers, ensembles, and source-album names. Review any partial or truncated search results before concluding absence.
+- **Browse by MBID.** If title searches miss, [browse](https://musicbrainz.org/doc/MusicBrainz_API#Browse) releases by verified artist MBID (`/release` with `artist`) or recordings by verified work MBID (`/recording` with `work`). For compilations, use `/release` with `track_artist` when the artist appears only in the track credits.
 
-Record verified aliases with their context and source in the run evidence. Do not infer one-to-one title translations from a flat bidirectional cache.
+  - When browsing recordings, use `inc=artist-credits+isrcs`. Adding `releases` returns HTTP 400, so check releases during the canonical recording lookup.
+  - Browse pages can be short. Add the number of returned items to the reported offset and continue until reaching the reported total.
 
-Use GPT-6 Luna (`gpt-6-luna`) for mapping-check agents. If that model is unavailable, report the limitation before choosing another model.
+### Before proposing deletion
 
-For large runs, mapping-check agents can research disjoint MSID groups from saved artifacts and propose decisions with evidence. Keep them read-only against ListenBrainz.
+Complete independent MusicBrainz recovery and review any partial results. A successful search can support deletion only after final review finds no acceptable recording.
 
-## Decisions and execution
+- Search a distinctive title without the original artist restriction. For generic titles, use a verified alternate credit with release or catalog context.
 
-Write `decisions.json` as an array with exactly one entry for every snapshot MSID. Each entry contains `recording_msid`, `verdict`, `reason`, and `evidence` pointing to the completed queries and identity sources. Join snapshots, queries, lookups, and decisions by `recording_msid`. Their array positions can differ. Derive source IDs from the matching snapshot object and target IDs from returned recording objects.
+- For romanized or translated metadata, inspect the native track listing and search its exact native title. Broaden localized searches to verified romanizations, credited composers, ensembles, and source album names.
 
-- `link`: acceptable recording identity, with `recording_mbid`.
-- `substitute`: same classical work / movement / arrangement with another performer, with `recording_mbid` and the substitution rationale.
-- `delete`: no acceptable match after recovery and final review, with `search_complete: true`.
-- `skip`: pending failed queries or unfinished research. State what remains unresolved.
+- For classical music, search other performers of the same work and movement if the original performance remains unmatched.
 
-After a mapping conflict, look up the existing recording ID and review its canonical identity. To replace an existing mapping after that review, include `previous_recording_mbid` in the decision. Execution permits replacement of that observed ID. An absent mapping is created normally, and the new mapping is confirmed through readback. Another existing mapping remains a conflict.
+  - Find performers in a label's listing for another edition with the same instrumentation and arrangement. Retry exact and fuzzy searches with their names and the movement title.
+  - If a hit covers another movement or groups several movements, inspect the release for the source movement. Apply the [classical substitution criteria](#check-recording-identity) before selecting a performance.
 
-Reconcile all groups against the snapshot. Resolve conflicting choices for one MSID and check that every occurrence is covered.
+## Record decisions
+
+For every proposed mapping, repeat the [MusicBrainz command](#search-musicbrainz-recordings) with `recording_msid` and `recording_mbid` in each query object. This looks up the canonical recording with artist credits, releases, ISRCs, and work relationships. Copy the returned `id`, since a merge can redirect to a surviving MBID. Plan preparation requires a successful canonical lookup for each selected MSID and target in the journal.
+
+Write `decisions.json` as an array with exactly one decision per snapshot MSID. Include `recording_msid`, `verdict`, `reason`, and `evidence` pointing to the queries and identity sources. Resolve conflicts and account for every occurrence.
+
+- `link` selects the matching `recording_mbid`.
+- `substitute` selects another classical performer's `recording_mbid` and explains the substitution.
+- `delete` requires completed recovery, final review, and `search_complete: true`. It covers every snapshot occurrence in the group.
+- `skip` leaves the group pending. State which queries failed or what research remains.
+
+## Prepare and apply actions
+
+Give every full plan, rebuild, subset, and retry its own unused filename. Keep each executed plan unchanged so you can match it to its journal.
+
+Build the initial plan with `prepare`. It validates the decisions and canonical MusicBrainz lookups locally. Omit `--recordings` only when the plan contains no mappings.
 
 ```bash
+plan="$run/batch-01.json"
+
 uv run \
   --no-sync \
   python -m lb_mapper.cli.prepare "$run/listens.json" "$run/decisions.json" \
     --recordings "$run/musicbrainz.jsonl" \
-    --output "$run/actions.json"
+    --output "$plan"
+```
+
+Match each action to its decision in `decisions.json` by `recording_msid` before checking authorization. Both `link` and `substitute` become entries in `mappings`. Each `delete` expands into separate `deletions` entries, so check authorization for each `(listened_at, recording_msid)` pair.
+
+Use the full plan only when every action is authorized and still outstanding. For partial authorization, copy the same `user` and only the authorized actions into a separate file. Select that file before the dry run, for example with `plan="$run/batch-02.json"`.
+
+Dry-run the selected plan without sending requests. Use the same file for `--apply`.
+
+```bash
 uv run \
   --no-sync \
-  python -m lb_mapper.cli.execute --input "$run/actions.json"
+  python -m lb_mapper.cli.execute --input "$plan"
+```
+
+Only `--apply` mutates mappings or listens. It verifies that `LB_USER` matches the plan `user` and owns `LB_TOKEN`, then checks account state before each action. Write the outcomes to a journal named after the selected plan.
+
+```bash
 uv run \
   --no-sync \
   python -m lb_mapper.cli.execute \
-    --input "$run/actions.json" \
-    --apply \
-    --output "$run/execution.jsonl"
+    --input "$plan" \
+    --output "${plan%.json}.jsonl" \
+    --apply
 ```
 
-Only the `--apply` command mutates the account. It checks the token owner and rejects conflicting mappings or changed listen / mapping state, so re-review those before rebuilding the plan. An HTTP failure stops the batch and preserves the failed result. Pause account operations until a bounded health check succeeds, then rebuild the remaining plan from execution and verification records. Exclude confirmed mappings and accepted deletion requests. Read back ambiguous mutations before deciding whether to retry them.
+### Account state and conflicts
 
-Successful deletion submission completes the deployment milestone. Do not wait for queued deletions to disappear unless the user requests confirmed removal. For an independent mapping audit or requested deletion confirmation, run:
+An export can list an MSID as unlinked even when a manual mapping exists. Reuse reviewed identities when the evidence still applies.
+
+- An existing mapping that matches the decision returns `unchanged` without a write. An absent mapping is submitted and confirmed by readback.
+- An absent listen returns `absent` without a write. Execution refuses to delete a listen that is now linked or manually mapped.
+
+Review any changed listen or mapping before rebuilding or retrying. For a mapping conflict, [verify the affected mapping](#verify-and-report). If it still exists, look up `actual_recording_mbid` in MusicBrainz and review its canonical identity. To replace it after review, copy the observed `actual_recording_mbid` into the decision's `previous_recording_mbid`, even if MusicBrainz redirects to another ID. Any other existing mapping remains a conflict.
+
+Later actions can succeed after a conflict. [Reconcile the entire batch](#resume-after-a-conflict-or-interruption) before retrying.
+
+## Resume after a conflict or interruption
+
+If you encounter an HTTP error, invalid JSON, or an unexpected response such as HTML with HTTP 200, pause new account commands until a bounded health check returns the expected JSON. HTTP 200 alone does not establish that ListenBrainz accepted a write.
+
+1. Reconcile every executed plan against all execution and verification journals, including records after the first error. `execute` appends outcomes without skipping actions from earlier attempts.
+
+   An error record may omit the request stage. Unless the evidence places the failure before the POST, assume the write may have reached the server. A crash can leave the last journal entry truncated or missing after submission. Treat the first action without a complete outcome as uncertain.
+
+   - Match mappings by `recording_msid` and exclude confirmed targets. [Read back uncertain mappings](#verify-and-report) before retrying.
+   - Match deletions by `(listened_at, recording_msid)` and exclude `absent` occurrences and every `scheduled` request. If submission is uncertain, keep the occurrence out of the retry plan until you establish what happened. A `pending` observation alone cannot rule out a queued request.
+
+2. If review changed `decisions.json`, [run `prepare` again](#prepare-and-apply-actions) with a fresh output path. This rebuilds the full plan, including actions that may already have succeeded. Otherwise, start from the plan you ran.
+
+3. Select only the remaining authorized actions for a new retry plan with the same `user`. Set `plan` to that file and repeat the dry run and `--apply` with it.
+
+## Verify and report
+
+Once ListenBrainz accepts a deletion, submission is complete. Check for removal only if the user requests confirmation. For that check or a mapping audit, copy the plan's `user` and only the `mappings` or `deletions` entries to check into `verify.json`.
 
 ```bash
 uv run \
   --no-sync \
   python -m lb_mapper.cli.verify \
-    --input "$run/actions.json" \
+    --input "$run/verify.json" \
     --output "$run/verification.jsonl"
 ```
 
-Report mapped MSIDs, affected occurrences, substitutions, pending research, errors, and deletion states separately. `scheduled` means ListenBrainz accepted a deletion request. Deletions usually run shortly after the hour, so immediate readback can remain pending. Report a listen as deleted only after verification returns `absent`. Verification appends timestamped observations. Use the latest observation for each mapping MSID or deletion occurrence when reporting current state, including across resumed journals. Verification exits 2 while deletions remain pending, and 1 on errors or mismatched mappings. See the [ListenBrainz API contract](https://listenbrainz.readthedocs.io/en/latest/users/api/core.html) for history retrieval and deletion timing.
+Verification appends timestamped observations. Use the latest observation across journals for each mapping or deletion. Verification exits 1 for errors or mapping mismatches and 2 for pending deletions alone.
+
+Report mapped MSIDs, affected occurrences, substitutions, pending research, errors, and deletion states separately. [Deletion processing](https://listenbrainz.readthedocs.io/en/latest/users/api/core.html) usually runs shortly after the hour. Report accepted requests as `scheduled` and a listen as deleted only after verification returns `absent`.
