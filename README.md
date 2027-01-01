@@ -13,7 +13,7 @@ The shared [map-listens skill](.agents/skills/map-listens/SKILL.md) runs in Code
 1. Collect the requested number of recent unlinked listens, preserving source metadata.
 2. Group repeated recording MSIDs and gather candidates from LB Labs and MusicBrainz.
 3. Recover missing matches with verified aliases, localized titles, and catalog queries.
-4. Review every decision. Another classical performer is acceptable only for the same work, movement, arrangement, instrumentation, and musical passage. Consider deletion only when an independent MusicBrainz search and final review find no acceptable recording.
+4. Review every decision, applying the [classical substitution criteria](.agents/skills/map-listens/SKILL.md#check-recording-identity) when considering another performer. Consider deletion only when an independent MusicBrainz search and final review find no acceptable recording.
 5. Apply authorized actions. Linking preserves submitted metadata. Once ListenBrainz accepts a deletion request, the listen is scheduled for removal. Ask for a later check if you also want confirmation that it was removed.
 
 Large history scans use the official ListenBrainz export API. Snapshots, candidate searches, review evidence, and execution results are saved under the ignored `runs/` directory. Successful searches can be resumed without repeating requests.

@@ -26,7 +26,7 @@ mkdir -p "$run"
 count=100
 ```
 
-Serialize ListenBrainz API and Labs requests in one process at a time per run, including health checks and verification. Both clients wait [`LB_REQUEST_INTERVAL`](../../../src/lb_mapper/__init__.py) seconds before each request. During instability, increase the delay and use bounded backoff. Avoid concurrent retry loops. Use one process for all MusicBrainz requests, including direct API research.
+Serialize ListenBrainz API and Labs requests in one process at a time per run, including health checks and verification. Both clients impose a fixed delay of [`LB_REQUEST_INTERVAL`](../../../src/lb_mapper/__init__.py) seconds before each request. During instability, add bounded backoff between commands or direct requests and avoid concurrent retry loops. Use one process for all MusicBrainz requests, including direct API research.
 
 For recent listens, `fetch_listens` walks the history newest first until it finds enough unlinked occurrences or reaches the end.
 
@@ -49,7 +49,9 @@ uv run \
     --export "$run/history.zip"
 ```
 
-For a bounded time window, call [`ListenBrainzClient.iter_listens`](../../../src/lb_mapper/lb_client.py) in Python. Pass the exclusive upper timestamp as `max_ts` and stop when listens fall below the lower bound. If the user wants new listens included during a long run, keep the original snapshot unchanged.
+For a bounded time window, call [`ListenBrainzClient.iter_listens`](../../../src/lb_mapper/lb_client.py) in Python with the exclusive upper timestamp as `max_ts` and stop when listens fall below the lower bound. Follow [`cli/fetch_listens.py`](../../../src/lb_mapper/cli/fetch_listens.py) to save a snapshot with `user` and an `unlinked` array. For each unlinked listen, map `artist_name`, `track_name`, and `release_name` to `artist`, `track`, and `release` and preserve the other snapshot fields.
+
+If the user wants new listens included during a long run, keep the original snapshot unchanged.
 
 1. Scan the requested window periodically and once more before finishing. Overlap successive scans to catch late arrivals.
 2. Compare each `(listened_at, recording_msid)` pair against all previous snapshots. Save only new unlinked occurrences in a separate snapshot per scan.
@@ -69,7 +71,7 @@ uv run \
 
 Labs normalizes pairs during bulk lookup. Request echoes and indices identify which input received a candidate. Different raw pairs can collide. Leave missing rows unresolved and never propagate hits between pairs based on normalization alone.
 
-Review exact candidates, then run fuzzy search on unresolved groups. Write `unresolved.json` as a snapshot filtered to those `unlinked` listens or an array of objects with `artist`, `track`, and `recording_msid`.
+Review exact candidates, then run fuzzy search on unresolved groups. Write `unresolved.json` as a snapshot filtered to those `unlinked` listens or an array of objects with `recording_msid`, `artist`, and `track`.
 
 ```bash
 uv run \
@@ -138,7 +140,7 @@ uv run \
 
 Use first-party track metadata, artist discographies, or publisher catalogs to identify the source edition. For endpoints outside `search_batch`, call [`mb_search._request`](../../../src/lb_mapper/mb_search.py) in Python to preserve request pacing.
 
-- **Album URLs.** If a source provides a digital album URL or an ID that resolves to one, try `/url` with the album URL as `resource` and `inc=release-rels`. Match each returned `resource` to the exact requested URL. A batch can omit URLs.
+- **Album URLs.** If a source provides a digital album URL or an ID that resolves to one, pass one URL as `resource` per `/url` lookup with `inc=release-rels`. When reviewing batch results from repeated `resource` parameters, match each echoed `resource` to the exact requested URL because the response can omit entries.
 
 - **Releases.** Search the [release index](https://musicbrainz.org/doc/MusicBrainz_API/Search/ReleaseSearch) for the verified album and artist aliases. If a title or URL lookup misses, try the label catalog number (`catno`) or `barcode`.
 
@@ -157,7 +159,9 @@ Use first-party track metadata, artist discographies, or publisher catalogs to i
 Complete independent MusicBrainz recovery and review any partial results. A successful search can support deletion only after final review finds no acceptable recording.
 
 - Search a distinctive title without the original artist restriction. For generic titles, use a verified alternate credit with release or catalog context.
+
 - For romanized or translated metadata, inspect the native track listing and search its exact native title. Broaden localized searches to verified romanizations, credited composers, ensembles, and source album names.
+
 - For classical music, search other performers of the same work and movement if the original performance remains unmatched.
 
   - Find performers in a label's listing for another edition with the same instrumentation and arrangement. Retry exact and fuzzy searches with their names and the movement title.
@@ -182,7 +186,7 @@ An export can list an MSID as unlinked even when a manual mapping exists. Reuse 
 - For a mapping conflict, [verify the affected mapping](#verify-and-report). If it still exists, look up `actual_recording_mbid` in MusicBrainz and review its canonical identity. To replace it after review, copy the observed `actual_recording_mbid` into the decision's `previous_recording_mbid`, even if MusicBrainz redirects to another ID. Any other existing mapping remains a conflict.
 - Re-review any listen or mapping state change before rebuilding the plan. Execution refuses to delete a listen that is now linked or manually mapped.
 
-Build the plan and validate the complete batch without sending requests. Omit `--recordings` only when the plan contains no mappings.
+Build the complete reviewed plan without sending requests. Omit `--recordings` only when the plan contains no mappings.
 
 ```bash
 uv run \
@@ -190,9 +194,19 @@ uv run \
   python -m lb_mapper.cli.prepare "$run/listens.json" "$run/decisions.json" \
     --recordings "$run/musicbrainz.jsonl" \
     --output "$run/actions.json"
+plan="$run/actions.json"
+```
+
+Match each action to its decision in `decisions.json` by `recording_msid` before checking authorization. Both `link` and `substitute` become entries in `mappings`. Each `delete` expands into separate `deletions` entries, so check authorization for each `(listened_at, recording_msid)` pair.
+
+Use the full plan only when every action is authorized and still outstanding. For partial authorization or [after an interruption](#resume-after-an-interruption), copy the same `user` and only the remaining authorized actions into `subset.json`. Set `plan="$run/subset.json"` before the dry run.
+
+Dry-run the selected plan without sending requests. Use that same file for `--apply`.
+
+```bash
 uv run \
   --no-sync \
-  python -m lb_mapper.cli.execute --input "$run/actions.json"
+  python -m lb_mapper.cli.execute --input "$plan"
 ```
 
 Only `--apply` mutates mappings or listens. It verifies that `LB_USER` matches the plan `user` and owns `LB_TOKEN` before applying authorized actions.
@@ -201,27 +215,29 @@ Only `--apply` mutates mappings or listens. It verifies that `LB_USER` matches t
 uv run \
   --no-sync \
   python -m lb_mapper.cli.execute \
-    --input "$run/actions.json" \
+    --input "$plan" \
     --output "$run/execution.jsonl" \
     --apply
 ```
 
 ## Resume after an interruption
 
-`execute` stops the batch on an HTTP error but can continue after a `JSONDecodeError`. ListenBrainz can return HTML with HTTP 200, and the client does not check every write response body. After an HTTP error, JSON error, or unexpected response, pause new account operations until a bounded health check returns the expected JSON.
+If you encounter an HTTP error, invalid JSON, or an unexpected response such as HTML with HTTP 200, pause new account commands until a bounded health check returns the expected JSON. HTTP 200 alone does not establish that ListenBrainz accepted a write.
 
-Repeating `prepare` recreates the full plan, and `execute` appends outcomes without skipping previous actions. If the preflight check failed, the client sent no write for that action. If submission or post-write readback failed, the write may already have reached the server.
+Repeating `prepare` recreates the full plan. `execute` appends outcomes without skipping previous actions. Keep `actions.json` and any executed subset unchanged.
 
-1. Keep the complete `actions.json` unchanged and reconcile it against the latest execution and verification records across journals.
+1. Reconcile the plan you ran against all execution and verification journals, including records after the first error. An error record may omit the request stage. Unless the evidence places the failure before the POST, assume the write may have reached the server.
 
-   - Match mappings by `recording_msid` and exclude confirmed targets. Read back uncertain mappings before retrying.
+   A crash can also truncate or lose the final journal entry after submission. Treat the first action without a complete outcome as uncertain.
+
+   - Match mappings by `recording_msid` and exclude confirmed targets. [Read back uncertain mappings](#verify-and-report) before retrying.
    - Match deletions by `(listened_at, recording_msid)` and exclude `absent` occurrences and every `scheduled` request. If submission is uncertain, keep the occurrence out of the retry plan until you establish what happened. A `pending` observation alone cannot rule out a queued request.
 
-2. Save the remaining actions with the same `user` in a separate plan. Use that plan as the only input to both the dry run and `--apply`.
+2. Save the remaining authorized actions in a new plan with the same `user`. Point `plan` to that file for both the [dry run and `--apply`](#prepare-and-apply-actions).
 
 ## Verify and report
 
-Once ListenBrainz accepts a deletion, submission is complete. Check for removal only if the user requests confirmation. For that check or an independent mapping audit, copy the plan's `user` and only the mappings or deletions to check into `verify.json`.
+Once ListenBrainz accepts a deletion, submission is complete. Check for removal only if the user requests confirmation. For that check or a mapping audit, copy the plan's `user` and only the `mappings` or `deletions` entries to check into `verify.json`.
 
 ```bash
 uv run \
