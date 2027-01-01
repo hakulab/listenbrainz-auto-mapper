@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import httpx
+
 from lb_mapper.lb_client import ListenBrainzClient
 from lb_mapper.review import DeletionAction, MappingAction
 
@@ -31,7 +33,13 @@ def apply_deletion(lb: ListenBrainzClient, user: str, item: DeletionAction) -> s
     if listen.is_linked or lb.get_manual_mapping(item['recording_msid']) is not None:
         raise ReviewConflict('Listen is now linked. Re-review before deleting it')
 
-    lb.delete_listen(item['listened_at'], item['recording_msid'])
+    try:
+        lb.delete_listen(item['listened_at'], item['recording_msid'])
+    except (httpx.HTTPError, ValueError) as exc:
+        raise RuntimeError(
+            'Deletion submission unconfirmed. Reconcile before retrying.'
+        ) from exc
+
     return 'scheduled'
 
 

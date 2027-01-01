@@ -85,6 +85,25 @@ def test_malformed_pages_cannot_establish_absence_or_exhausted_history(
                 lb.get_listen('user', TIMESTAMP, MSID)
 
 
+@pytest.mark.parametrize(
+    'items',
+    (
+        [api_listen(TIMESTAMP - 1, 1), api_listen(TIMESTAMP, 2)],
+        [api_listen(TIMESTAMP + 1, 1)],
+    ),
+)
+def test_out_of_order_and_out_of_range_pages_cannot_prove_absence(
+    items: list[dict[str, Any]],
+) -> None:
+    with ListenBrainzClient('offline') as lb:
+        response = httpx.Response(200, json={'payload': {'listens': items}})
+        with (
+            patch.object(lb, '_request', return_value=response),
+            pytest.raises(ValueError),
+        ):
+            lb.get_listen('user', TIMESTAMP, MSID)
+
+
 def test_invalid_required_listen_fields_fail_at_the_boundary() -> None:
     valid = api_listen(TIMESTAMP, 1)
     metadata = valid['track_metadata']
@@ -187,25 +206,6 @@ def test_account_writes_require_acknowledgment(response: httpx.Response) -> None
             lb.submit_mapping(MSID, MBID)
         with pytest.raises(ValueError):
             lb.delete_listen(TIMESTAMP, MSID)
-
-
-@pytest.mark.parametrize(
-    'items',
-    (
-        [api_listen(TIMESTAMP - 1, 1), api_listen(TIMESTAMP, 2)],
-        [api_listen(TIMESTAMP + 1, 1)],
-    ),
-)
-def test_out_of_order_and_out_of_range_pages_cannot_prove_absence(
-    items: list[dict[str, Any]],
-) -> None:
-    with ListenBrainzClient('offline') as lb:
-        response = httpx.Response(200, json={'payload': {'listens': items}})
-        with (
-            patch.object(lb, '_request', return_value=response),
-            pytest.raises(ValueError),
-        ):
-            lb.get_listen('user', TIMESTAMP, MSID)
 
 
 def test_truthy_token_validation_values_do_not_authorize_writes() -> None:

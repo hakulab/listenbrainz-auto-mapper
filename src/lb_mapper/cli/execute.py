@@ -18,9 +18,7 @@ from lb_mapper.lb_client import ListenBrainzClient
 from lb_mapper.review import ActionPlan, DeletionAction, MappingAction, validate_actions
 
 
-def _execute(
-    lb: ListenBrainzClient, user: str, data: ActionPlan, stream: TextIO
-) -> None:
+def _execute(lb: ListenBrainzClient, data: ActionPlan, stream: TextIO) -> None:
     failed = False
 
     for action, items in (
@@ -35,7 +33,7 @@ def _execute(
                 record['status'] = (
                     apply_mapping(lb, cast(MappingAction, item))
                     if action == 'mapping'
-                    else apply_deletion(lb, user, cast(DeletionAction, item))
+                    else apply_deletion(lb, data['user'], cast(DeletionAction, item))
                 )
             except (httpx.HTTPError, ValueError, RuntimeError) as exc:
                 failed = True
@@ -88,7 +86,7 @@ def main() -> None:
 
         context = args.output.open('a') if args.output else nullcontext(sys.stdout)
         with context as stream:
-            _execute(lb, user, data, stream)
+            _execute(lb, data, stream)
 
 
 if __name__ == '__main__':
