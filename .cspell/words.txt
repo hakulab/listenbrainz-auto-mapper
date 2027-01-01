@@ -1,6 +1,7 @@
 addopts
 artistname
 capsys
+catno
 devkit
 direnv
 dotenv
