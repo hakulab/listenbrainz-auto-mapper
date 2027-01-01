@@ -36,8 +36,12 @@ def apply_deletion(lb: ListenBrainzClient, user: str, item: DeletionAction) -> s
     try:
         lb.delete_listen(item['listened_at'], item['recording_msid'])
     except (httpx.HTTPError, ValueError) as exc:
+        cause = type(exc).__name__
+        if isinstance(exc, httpx.HTTPStatusError):
+            cause += f' HTTP {exc.response.status_code}'
+
         raise RuntimeError(
-            'Deletion submission unconfirmed. Reconcile before retrying.'
+            f'Deletion submission unconfirmed ({cause}). Reconcile before retrying.'
         ) from exc
 
     return 'scheduled'

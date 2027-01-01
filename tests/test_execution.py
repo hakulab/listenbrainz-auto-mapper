@@ -210,8 +210,18 @@ def test_batch_stops_after_recording_an_uncertain_result(
     lb.get_listen.assert_not_called()
 
 
-@pytest.mark.parametrize('submitted', (False, True))
-def test_deletion_error_identifies_an_unconfirmed_submission(submitted: bool) -> None:
+@pytest.mark.parametrize(
+    'method, status, cause',
+    (
+        ('GET', 200, 'JSONDecodeError'),
+        ('POST', 200, 'JSONDecodeError'),
+        ('POST', None, 'ReadTimeout'),
+        ('POST', 401, '401'),
+    ),
+)
+def test_deletion_error_identifies_an_unconfirmed_submission(
+    method: str, status: int | None, cause: str
+) -> None:
     plan = validate_actions(
         {'user': 'user', 'deletions': [occurrence(), occurrence(TIMESTAMP - 1)]}
     )
@@ -219,12 +229,19 @@ def test_deletion_error_identifies_an_unconfirmed_submission(submitted: bool) ->
     missing = httpx.Response(
         404, json={'status': 'none'}, request=httpx.Request('GET', 'https://test')
     )
-    method = 'POST' if submitted else 'GET'
-    invalid = httpx.Response(
-        200,
-        text='<html>private body</html>',
-        request=httpx.Request(method, 'https://test'),
+    failed_request = httpx.Request(
+        method,
+        'https://test/?key=private-query',
+        headers={'Authorization': 'Token private-header'},
     )
+    invalid = (
+        httpx.ReadTimeout('private detail', request=failed_request)
+        if status is None
+        else httpx.Response(
+            status, text='<html>private body</html>', request=failed_request
+        )
+    )
+    submitted = method == 'POST'
     responses = [missing, invalid] if submitted else [invalid]
     output = io.StringIO()
 
@@ -241,7 +258,8 @@ def test_deletion_error_identifies_an_unconfirmed_submission(submitted: bool) ->
     row = json.loads(output.getvalue())
     assert row['status'] == 'error'
     assert ('Deletion submission unconfirmed' in row['error']) is submitted
-    assert 'private body' not in row['error']
+    assert cause in row['error']
+    assert 'private' not in output.getvalue()
     lookup.assert_called_once_with('user', TIMESTAMP, MSID)
     assert request.call_args.args[0] == method
 
