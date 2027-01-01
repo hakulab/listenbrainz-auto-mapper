@@ -42,6 +42,7 @@ For large or sparse histories, fetch the enriched export recommended for [comple
 uv run \
   --no-sync \
   python -m lb_mapper.cli.export_history --output "$run/history.zip"
+
 uv run \
   --no-sync \
   python -m lb_mapper.cli.fetch_listens "$count" \
@@ -91,7 +92,7 @@ Treat exact and fuzzy hits as candidates regardless of score. A saved first-part
 
   - Compare the track's title, credits, release date, disc and track numbers, and duration when available. Album listings can include performers from other tracks and show total durations for grouped works.
   - Check that the ISRC belongs to this track and not a neighboring one. A matching ISRC supports a link, but several recording entries can share it, including edits.
-  - When titles or durations repeat, check guest credits and language. Compare track positions and neighboring tracks to distinguish versions with the same title and performers.
+  - For similar titles, credits, or durations, compare the actual performers, arrangement, guest credits, and language on the source and candidate releases. Use track positions and neighboring tracks to distinguish versions with the same title and performers.
   - If the canonical title, credits, or duration differ, confirm the version independently with publisher track credits or a corroborated track ISRC. Leave unresolved conflicts pending.
 
 - **Names and titles.** Require corroborating evidence for generic titles, ambiguous romanizations, similar spellings, shared given names, and kanji homophones.
@@ -180,28 +181,25 @@ Write `decisions.json` as an array with exactly one decision per snapshot MSID. 
 
 ## Prepare and apply actions
 
-An export can list an MSID as unlinked even when a manual mapping exists. Reuse reviewed identities when the evidence still applies. With `--apply`, `execute` checks account state before each action.
+Give every full plan, rebuild, subset, and retry its own unused filename. Keep each executed plan unchanged so you can match it to its journal.
 
-- An existing mapping that matches the decision returns `unchanged` without a write. An absent mapping is submitted and confirmed by readback.
-- For a mapping conflict, [verify the affected mapping](#verify-and-report). If it still exists, look up `actual_recording_mbid` in MusicBrainz and review its canonical identity. To replace it after review, copy the observed `actual_recording_mbid` into the decision's `previous_recording_mbid`, even if MusicBrainz redirects to another ID. Any other existing mapping remains a conflict.
-- Re-review any listen or mapping state change before rebuilding the plan. Execution refuses to delete a listen that is now linked or manually mapped.
-
-Build the complete reviewed plan without sending requests. Omit `--recordings` only when the plan contains no mappings.
+Build the initial plan with `prepare`. It validates the decisions and canonical MusicBrainz lookups locally. Omit `--recordings` only when the plan contains no mappings.
 
 ```bash
+plan="$run/batch-01.json"
+
 uv run \
   --no-sync \
   python -m lb_mapper.cli.prepare "$run/listens.json" "$run/decisions.json" \
     --recordings "$run/musicbrainz.jsonl" \
-    --output "$run/actions.json"
-plan="$run/actions.json"
+    --output "$plan"
 ```
 
 Match each action to its decision in `decisions.json` by `recording_msid` before checking authorization. Both `link` and `substitute` become entries in `mappings`. Each `delete` expands into separate `deletions` entries, so check authorization for each `(listened_at, recording_msid)` pair.
 
-Use the full plan only when every action is authorized and still outstanding. For partial authorization or [after an interruption](#resume-after-an-interruption), copy the same `user` and only the remaining authorized actions into `subset.json`. Set `plan="$run/subset.json"` before the dry run.
+Use the full plan only when every action is authorized and still outstanding. For partial authorization, copy the same `user` and only the authorized actions into a separate file. Select that file before the dry run, for example with `plan="$run/batch-02.json"`.
 
-Dry-run the selected plan without sending requests. Use that same file for `--apply`.
+Dry-run the selected plan without sending requests. Use the same file for `--apply`.
 
 ```bash
 uv run \
@@ -209,31 +207,42 @@ uv run \
   python -m lb_mapper.cli.execute --input "$plan"
 ```
 
-Only `--apply` mutates mappings or listens. It verifies that `LB_USER` matches the plan `user` and owns `LB_TOKEN` before applying authorized actions.
+Only `--apply` mutates mappings or listens. It verifies that `LB_USER` matches the plan `user` and owns `LB_TOKEN`, then checks account state before each action. Write the outcomes to a journal named after the selected plan.
 
 ```bash
 uv run \
   --no-sync \
   python -m lb_mapper.cli.execute \
     --input "$plan" \
-    --output "$run/execution.jsonl" \
+    --output "${plan%.json}.jsonl" \
     --apply
 ```
 
-## Resume after an interruption
+### Account state and conflicts
+
+An export can list an MSID as unlinked even when a manual mapping exists. Reuse reviewed identities when the evidence still applies.
+
+- An existing mapping that matches the decision returns `unchanged` without a write. An absent mapping is submitted and confirmed by readback.
+- An absent listen returns `absent` without a write. Execution refuses to delete a listen that is now linked or manually mapped.
+
+Review any changed listen or mapping before rebuilding or retrying. For a mapping conflict, [verify the affected mapping](#verify-and-report). If it still exists, look up `actual_recording_mbid` in MusicBrainz and review its canonical identity. To replace it after review, copy the observed `actual_recording_mbid` into the decision's `previous_recording_mbid`, even if MusicBrainz redirects to another ID. Any other existing mapping remains a conflict.
+
+Later actions can succeed after a conflict. [Reconcile the entire batch](#resume-after-a-conflict-or-interruption) before retrying.
+
+## Resume after a conflict or interruption
 
 If you encounter an HTTP error, invalid JSON, or an unexpected response such as HTML with HTTP 200, pause new account commands until a bounded health check returns the expected JSON. HTTP 200 alone does not establish that ListenBrainz accepted a write.
 
-Repeating `prepare` recreates the full plan. `execute` appends outcomes without skipping previous actions. Keep `actions.json` and any executed subset unchanged.
+1. Reconcile every executed plan against all execution and verification journals, including records after the first error. `execute` appends outcomes without skipping actions from earlier attempts.
 
-1. Reconcile the plan you ran against all execution and verification journals, including records after the first error. An error record may omit the request stage. Unless the evidence places the failure before the POST, assume the write may have reached the server.
-
-   A crash can also truncate or lose the final journal entry after submission. Treat the first action without a complete outcome as uncertain.
+   An error record may omit the request stage. Unless the evidence places the failure before the POST, assume the write may have reached the server. A crash can leave the last journal entry truncated or missing after submission. Treat the first action without a complete outcome as uncertain.
 
    - Match mappings by `recording_msid` and exclude confirmed targets. [Read back uncertain mappings](#verify-and-report) before retrying.
    - Match deletions by `(listened_at, recording_msid)` and exclude `absent` occurrences and every `scheduled` request. If submission is uncertain, keep the occurrence out of the retry plan until you establish what happened. A `pending` observation alone cannot rule out a queued request.
 
-2. Save the remaining authorized actions in a new plan with the same `user`. Point `plan` to that file for both the [dry run and `--apply`](#prepare-and-apply-actions).
+2. If review changed `decisions.json`, [run `prepare` again](#prepare-and-apply-actions) with a fresh output path. This rebuilds the full plan, including actions that may already have succeeded. Otherwise, start from the plan you ran.
+
+3. Select only the remaining authorized actions for a new retry plan with the same `user`. Set `plan` to that file and repeat the dry run and `--apply` with it.
 
 ## Verify and report
 
